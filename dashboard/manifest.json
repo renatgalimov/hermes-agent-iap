@@ -1,0 +1,8 @@
+{
+  "name": "agent-iap",
+  "label": "agent-iap approvals",
+  "description": "Pending agent-iap approval questions, answerable from Hermes.",
+  "version": "0.1.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}

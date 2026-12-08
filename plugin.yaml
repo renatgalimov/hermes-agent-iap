@@ -1,0 +1,3 @@
+name: agent-iap
+version: 0.1.0
+description: "Answer agent-iap approval questions from the Hermes desktop app."

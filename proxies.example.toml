@@ -1,0 +1,5 @@
+# Copy to proxies.toml. One URL per agent-iap control plane (`server.admin_listen`),
+# with its admin token as the password: http://:TOKEN@host:port
+urls = [
+  "http://:ADMIN_TOKEN@127.0.0.1:8081",
+]
