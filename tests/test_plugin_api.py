@@ -65,16 +65,19 @@ class FakeAgentIap:
         self.server.shutdown()
 
 
+
 class PluginApiTest(unittest.TestCase):
     def build_client(self, fake, decoy_port):
         proxies_file = Path(tempfile.mkdtemp()) / "proxies.toml"
         proxies_file.write_text(
-            f'''
-urls = [
-  "http://:admin-secret@127.0.0.1:{fake.port}",
-  "http://:admin-secret@127.0.0.1:{decoy_port}",
-]
-'''
+            f"""
+[[proxies]]
+label = "Work"
+url = "http://:admin-secret@127.0.0.1:{fake.port}"
+
+[[proxies]]
+url = "http://:admin-secret@127.0.0.1:{decoy_port}"
+"""
         )
         app = FastAPI()
         app.include_router(plugin_api.build_router(proxies_file))
@@ -86,7 +89,7 @@ urls = [
         server.server_close()
         return port
 
-    def test_pending__when_one_proxy_has_a_question_and_another_is_down__should_list_both(self):
+    def test_pending__when_one_proxy_has_a_question_and_another_is_down__should_list_both_with_labels(self):
         fake = FakeAgentIap()
         self.addCleanup(fake.close)
         decoy_port = self.unused_port()
@@ -96,8 +99,8 @@ urls = [
             client.get("/pending").json(),
             {
                 "proxies": [
-                    {"name": f"http://127.0.0.1:{fake.port}", "error": None, "questions": [QUESTION]},
-                    {"name": f"http://127.0.0.1:{decoy_port}", "error": "not reachable", "questions": []},
+                    {"address": f"http://127.0.0.1:{fake.port}", "label": "Work", "error": None, "questions": [QUESTION]},
+                    {"address": f"http://127.0.0.1:{decoy_port}", "label": "", "error": "not reachable", "questions": []},
                 ]
             },
         )
@@ -107,7 +110,7 @@ urls = [
         self.addCleanup(fake.close)
         client = self.build_client(fake, self.unused_port())
 
-        response = client.post("/decide", json={"proxy": f"http://127.0.0.1:{fake.port}", "id": "q1", "verdict": "allow", "remember": False})
+        response = client.post("/decide", json={"address": f"http://127.0.0.1:{fake.port}", "id": "q1", "verdict": "allow", "remember": False})
 
         self.assertEqual(
             (response.status_code, response.json(), fake.decide_calls),
@@ -120,7 +123,7 @@ urls = [
         self.addCleanup(fake.close)
         client = self.build_client(fake, self.unused_port())
 
-        response = client.post("/decide", json={"proxy": f"http://127.0.0.1:{fake.port}", "id": "q1", "verdict": "allow", "remember": True})
+        response = client.post("/decide", json={"address": f"http://127.0.0.1:{fake.port}", "id": "q1", "verdict": "allow", "remember": True})
 
         self.assertEqual((response.status_code, response.json()), (409, {"detail": refusal}))
 
@@ -130,7 +133,7 @@ urls = [
         decoy_port = self.unused_port()
         client = self.build_client(fake, decoy_port)
 
-        response = client.post("/decide", json={"proxy": "http://127.0.0.1:1", "id": "q1", "verdict": "deny", "remember": False})
+        response = client.post("/decide", json={"address": "http://127.0.0.1:1", "id": "q1", "verdict": "deny", "remember": False})
 
         self.assertEqual(
             (response.status_code, response.json(), fake.decide_calls),
@@ -140,7 +143,6 @@ urls = [
                 [],
             ),
         )
-
 
     def test_pending__when_one_proxy_answers_html__should_report_it_and_still_list_the_other(self):
         fake = FakeAgentIap()
@@ -153,11 +155,18 @@ urls = [
             client.get("/pending").json(),
             {
                 "proxies": [
-                    {"name": f"http://127.0.0.1:{fake.port}", "error": None, "questions": [QUESTION]},
-                    {"name": f"http://127.0.0.1:{html_server.port}", "error": "did not answer with JSON", "questions": []},
+                    {"address": f"http://127.0.0.1:{fake.port}", "label": "Work", "error": None, "questions": [QUESTION]},
+                    {"address": f"http://127.0.0.1:{html_server.port}", "label": "", "error": "did not answer with JSON", "questions": []},
                 ]
             },
         )
+
+
+ONE_PROXY_TOML = '[[proxies]]\nlabel = "Work"\nurl = "http://:one@127.0.0.1:8081"\n'
+TWO_PROXIES_TOML = (
+    '[[proxies]]\nlabel = "Work"\nurl = "http://:one@127.0.0.1:8081"\n\n'
+    '[[proxies]]\nlabel = "Personal"\nurl = "https://:two@iap.example.com"\n'
+)
 
 
 class ProxySettingsTest(unittest.TestCase):
@@ -169,12 +178,12 @@ class ProxySettingsTest(unittest.TestCase):
         app.include_router(plugin_api.build_router(proxies_file))
         return TestClient(app), proxies_file
 
-    def test_list_proxies__when_two_are_configured__should_return_their_names_without_tokens(self):
-        client, _ = self.build_client('urls = ["http://:one@127.0.0.1:8081", "https://:two@iap.example.com"]\n')
+    def test_list_proxies__when_two_are_configured__should_return_addresses_and_labels_without_tokens(self):
+        client, _ = self.build_client(TWO_PROXIES_TOML)
 
         self.assertEqual(
             client.get("/proxies").json(),
-            {"proxies": [{"name": "http://127.0.0.1:8081"}, {"name": "https://iap.example.com"}]},
+            {"proxies": [{"address": "http://127.0.0.1:8081", "label": "Work"}, {"address": "https://iap.example.com", "label": "Personal"}]},
         )
 
     def test_pending__when_proxies_file_is_missing__should_list_no_proxies(self):
@@ -185,34 +194,53 @@ class ProxySettingsTest(unittest.TestCase):
     def test_add_proxy__when_proxies_file_is_missing__should_create_it_readable_only_by_owner(self):
         client, proxies_file = self.build_client(None)
 
-        response = client.post("/proxies", json={"url": "http://127.0.0.1:8081", "admin_token": "s3cret/+"})
+        response = client.post("/proxies", json={"url": "http://127.0.0.1:8081", "label": "Work \"main\"", "admin_token": "s3cret/+"})
 
         self.assertEqual(
             (response.status_code, response.json(), proxies_file.read_text(), proxies_file.stat().st_mode & 0o777),
-            (200, {"proxies": [{"name": "http://127.0.0.1:8081"}]}, 'urls = [\n  "http://:s3cret%2F%2B@127.0.0.1:8081",\n]\n', 0o600),
+            (
+                200,
+                {"proxies": [{"address": "http://127.0.0.1:8081", "label": 'Work "main"'}]},
+                '[[proxies]]\nlabel = "Work \\"main\\""\nurl = "http://:s3cret%2F%2B@127.0.0.1:8081"\n',
+                0o600,
+            ),
         )
 
-    def test_add_proxy__when_already_configured__should_replace_its_token(self):
-        client, proxies_file = self.build_client('urls = ["http://:old@127.0.0.1:8081", "http://:other@127.0.0.1:8082"]\n')
+    def test_add_proxy__when_already_configured__should_replace_its_label_and_token(self):
+        client, proxies_file = self.build_client(TWO_PROXIES_TOML)
 
-        response = client.post("/proxies", json={"url": "http://127.0.0.1:8081/", "admin_token": "new"})
+        response = client.post("/proxies", json={"url": "http://127.0.0.1:8081/", "label": "Office", "admin_token": "new"})
 
         self.assertEqual(
             (response.json(), proxies_file.read_text()),
             (
-                {"proxies": [{"name": "http://127.0.0.1:8081"}, {"name": "http://127.0.0.1:8082"}]},
-                'urls = [\n  "http://:new@127.0.0.1:8081",\n  "http://:other@127.0.0.1:8082",\n]\n',
+                {"proxies": [{"address": "http://127.0.0.1:8081", "label": "Office"}, {"address": "https://iap.example.com", "label": "Personal"}]},
+                '[[proxies]]\nlabel = "Office"\nurl = "http://:new@127.0.0.1:8081"\n\n'
+                '[[proxies]]\nlabel = "Personal"\nurl = "https://:two@iap.example.com"\n',
+            ),
+        )
+
+    def test_add_proxy__when_already_configured_and_token_is_empty__should_rename_and_keep_the_token(self):
+        client, proxies_file = self.build_client(ONE_PROXY_TOML)
+
+        response = client.post("/proxies", json={"url": "http://127.0.0.1:8081", "label": "Office", "admin_token": ""})
+
+        self.assertEqual(
+            (response.json(), proxies_file.read_text()),
+            (
+                {"proxies": [{"address": "http://127.0.0.1:8081", "label": "Office"}]},
+                '[[proxies]]\nlabel = "Office"\nurl = "http://:one@127.0.0.1:8081"\n',
             ),
         )
 
     def test_add_proxy__when_url_is_not_http__should_return_422_and_keep_file(self):
-        client, proxies_file = self.build_client('urls = ["http://:one@127.0.0.1:8081"]\n')
+        client, proxies_file = self.build_client(ONE_PROXY_TOML)
 
         response = client.post("/proxies", json={"url": "127.0.0.1:8081", "admin_token": "new"})
 
         self.assertEqual(
             (response.status_code, response.json(), proxies_file.read_text()),
-            (422, {"detail": "127.0.0.1:8081 is not an http:// or https:// URL"}, 'urls = ["http://:one@127.0.0.1:8081"]\n'),
+            (422, {"detail": "127.0.0.1:8081 is not an http:// or https:// URL"}, '[[proxies]]\nlabel = "Work"\nurl = "http://:one@127.0.0.1:8081"\n'),
         )
 
     def test_add_proxy__when_url_carries_a_token__should_return_422(self):
@@ -235,12 +263,15 @@ class ProxySettingsTest(unittest.TestCase):
             (422, {"detail": "http://127.0.0.1:8081/admin has a path; give only scheme, host and port"}),
         )
 
-    def test_add_proxy__when_token_is_empty__should_return_422(self):
+    def test_add_proxy__when_new_and_token_is_empty__should_return_422(self):
         client, _ = self.build_client(None)
 
         response = client.post("/proxies", json={"url": "http://127.0.0.1:8081", "admin_token": ""})
 
-        self.assertEqual((response.status_code, response.json()), (422, {"detail": "the admin token is empty"}))
+        self.assertEqual(
+            (response.status_code, response.json()),
+            (422, {"detail": "http://127.0.0.1:8081 is not configured yet, so it needs an admin token"}),
+        )
 
     def test_add_proxy__when_url_is_ipv6__should_keep_the_brackets_and_reload(self):
         client, proxies_file = self.build_client(None)
@@ -249,7 +280,7 @@ class ProxySettingsTest(unittest.TestCase):
 
         self.assertEqual(
             (client.get("/proxies").json(), proxies_file.read_text()),
-            ({"proxies": [{"name": "http://[::1]:8081"}]}, 'urls = [\n  "http://:tok@[::1]:8081",\n]\n'),
+            ({"proxies": [{"address": "http://[::1]:8081", "label": ""}]}, '[[proxies]]\nlabel = ""\nurl = "http://:tok@[::1]:8081"\n'),
         )
 
     def test_add_proxy__when_port_is_out_of_range__should_return_422(self):
@@ -269,32 +300,35 @@ class ProxySettingsTest(unittest.TestCase):
 
         TestClient(app).post("/proxies", json={"url": "http://127.0.0.1:8081", "admin_token": "tok"})
 
-        self.assertEqual(proxies_file.read_text(), 'urls = [\n  "http://:tok@127.0.0.1:8081",\n]\n')
+        self.assertEqual(proxies_file.read_text(), '[[proxies]]\nlabel = ""\nurl = "http://:tok@127.0.0.1:8081"\n')
 
     def test_list_proxies__when_proxies_file_is_malformed__should_return_500_naming_the_file(self):
-        client, proxies_file = self.build_client('urls = ["http://:one@127.0.0.1:8081"\n')
+        client, proxies_file = self.build_client('[[proxies]]\nurl = "http://:one@127.0.0.1:8081\n')
 
         response = client.get("/proxies")
 
         self.assertEqual(
             (response.status_code, response.json()["detail"].replace(str(proxies_file), "<proxies_file>")),
-            (500, "<proxies_file>: Unclosed array (at end of document)"),
+            (500, "<proxies_file>: Illegal character '\\n' (at line 2, column 34)"),
         )
 
     def test_remove_proxy__when_configured__should_drop_it_from_file(self):
-        client, proxies_file = self.build_client('urls = ["http://:one@127.0.0.1:8081", "http://:two@127.0.0.1:8082"]\n')
+        client, proxies_file = self.build_client(TWO_PROXIES_TOML)
 
-        response = client.delete("/proxies", params={"name": "http://127.0.0.1:8081"})
+        response = client.delete("/proxies", params={"address": "http://127.0.0.1:8081"})
 
         self.assertEqual(
             (response.json(), proxies_file.read_text()),
-            ({"proxies": [{"name": "http://127.0.0.1:8082"}]}, 'urls = [\n  "http://:two@127.0.0.1:8082",\n]\n'),
+            (
+                {"proxies": [{"address": "https://iap.example.com", "label": "Personal"}]},
+                '[[proxies]]\nlabel = "Personal"\nurl = "https://:two@iap.example.com"\n',
+            ),
         )
 
     def test_remove_proxy__when_not_configured__should_return_404(self):
-        client, _ = self.build_client('urls = ["http://:one@127.0.0.1:8081"]\n')
+        client, _ = self.build_client(ONE_PROXY_TOML)
 
-        response = client.delete("/proxies", params={"name": "http://127.0.0.1:1"})
+        response = client.delete("/proxies", params={"address": "http://127.0.0.1:1"})
 
         self.assertEqual(
             (response.status_code, response.json()),
