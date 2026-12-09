@@ -5,6 +5,8 @@ import {
   Badge,
   Button,
   EmptyState,
+  Input,
+  ListRow,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
   STATUSBAR_AREAS,
@@ -12,8 +14,10 @@ import {
   coarseElapsed,
   haptic,
   host,
+  pluginSettingsHref,
   useValue
 } from '@hermes/plugin-sdk'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const PAGE_PATH = '/agent-iap'
@@ -121,11 +125,117 @@ function ApprovalsPage({ ctx, refresh }) {
     })
   }
 
+  if (pending && pending.proxies.length === 0) {
+    return jsx(EmptyState, {
+      title: 'No agent-iap configured',
+      description: 'Add the admin address and token of each agent-iap whose questions you want to answer here.',
+      action: jsx(Button, { onClick: () => host.navigate(pluginSettingsHref('agent-iap')), children: 'Add agent-iap' })
+    })
+  }
+
   return jsxs('div', {
     className: 'flex h-full flex-col gap-5 overflow-y-auto p-4',
     children: [
       jsx('h1', { className: 'text-base font-medium', children: 'agent-iap approvals' }),
+      backendError &&
+        jsx('div', {
+          role: 'alert',
+          className: 'text-xs text-destructive',
+          children: `The agent-iap backend stopped answering, so this list may be stale: ${backendError}`
+        }),
       ...(pending?.proxies ?? []).map(proxy => jsx(ProxySection, { ctx, proxy, refresh }, proxy.name))
+    ]
+  })
+}
+
+function describeError(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function ProxySettingsPage({ ctx, refresh }) {
+  const [proxies, setProxies] = useState(null)
+  const [url, setUrl] = useState('')
+  const [adminToken, setAdminToken] = useState('')
+  const [formError, setFormError] = useState(null)
+
+  useEffect(() => {
+    ctx
+      .rest('/proxies')
+      .then(listing => setProxies(listing.proxies))
+      .catch(error => setFormError(describeError(error)))
+  }, [ctx])
+
+  const applyListing = listing => {
+    setProxies(listing.proxies)
+    setFormError(null)
+    refresh()
+  }
+
+  const addProxy = async event => {
+    event.preventDefault()
+    try {
+      applyListing(await ctx.rest('/proxies', { method: 'POST', body: { url, admin_token: adminToken } }))
+      setUrl('')
+      setAdminToken('')
+    } catch (error) {
+      setFormError(describeError(error))
+    }
+  }
+
+  const removeProxy = async name => {
+    try {
+      applyListing(await ctx.rest(`/proxies?name=${encodeURIComponent(name)}`, { method: 'DELETE' }))
+    } catch (error) {
+      host.notifyError(error, `Could not remove ${name}`)
+    }
+  }
+
+  return jsxs('div', {
+    className: 'flex flex-col gap-2',
+    children: [
+      ...(proxies ?? []).map(proxy =>
+        jsx(
+          ListRow,
+          {
+            title: proxy.name,
+            description: 'Admin token saved',
+            action: jsx(Button, {
+              size: 'sm',
+              variant: 'outline',
+              onClick: () => removeProxy(proxy.name),
+              children: 'Remove'
+            })
+          },
+          proxy.name
+        )
+      ),
+      jsx(ListRow, {
+        title: 'Add an agent-iap',
+        description:
+          "Its server.admin_listen address and admin token. Adding an address that is already listed replaces its token.",
+        wide: true,
+        below: jsxs('form', {
+          className: 'flex flex-col gap-2 pt-2',
+          onSubmit: addProxy,
+          children: [
+            jsx(Input, {
+              'aria-label': 'Admin address',
+              placeholder: 'http://127.0.0.1:8081',
+              value: url,
+              onChange: event => setUrl(event.target.value)
+            }),
+            jsx(Input, {
+              'aria-label': 'Admin token',
+              type: 'password',
+              placeholder: 'Admin token',
+              value: adminToken,
+              onChange: event => setAdminToken(event.target.value)
+            }),
+            formError && jsx('div', { role: 'alert', className: 'text-xs text-destructive', children: formError }),
+            jsx(Button, { type: 'submit', size: 'sm', className: 'self-start', children: 'Add' })
+          ]
+        })
+      })
     ]
   })
 }
@@ -173,13 +283,20 @@ export default {
         $backendError.set(null)
         announceNewQuestions(pending)
       } catch (error) {
-        $backendError.set(error instanceof Error ? error.message : String(error))
+        $backendError.set(describeError(error))
       }
     }
 
     refresh()
     ctx.setInterval(refresh, POLL_INTERVAL_MS)
     ctx.onDispose(() => $pending.set(null))
+
+    ctx.registerSettingsPage?.({
+      id: 'settings',
+      title: 'agent-iap',
+      icon: 'shield',
+      render: () => jsx(ProxySettingsPage, { ctx, refresh })
+    })
 
     ctx.registerMany([
       {
