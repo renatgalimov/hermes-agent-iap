@@ -1,5 +1,5 @@
-# Copy to proxies.toml. One URL per agent-iap control plane (`server.admin_listen`),
-# with its admin token as the password: http://:TOKEN@host:port
-urls = [
-  "http://:ADMIN_TOKEN@127.0.0.1:8081",
-]
+# Lives at ~/.hermes/plugin-data/agent-iap/proxies.toml; Settings → Plugins → agent-iap in the Hermes app writes it.
+# One table per agent-iap control plane (`server.admin_listen`), with its admin token as the URL's password.
+[[proxies]]
+label = "Work"
+url = "http://:ADMIN_TOKEN@127.0.0.1:8081"
